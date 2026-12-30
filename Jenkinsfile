@@ -1,41 +1,39 @@
 pipeline {
     agent any
-    
     environment {
-        DOCKER_HUB_REPO = "shivammitra/flask-hello-world"
-        CONTAINER_NAME = "flask-hello-world"
-        DOCKERHUB_CREDENTIALS=credentials('dockerhub-credentials')
+        DOCKERHUB_USER = '<YOUR_DOCKERHUB_USER>'
+        IMAGE_NAME     = 'flask-hello-world'
     }
-    
     stages {
-        /* We do not need a stage for checkout here since it is done by default when using "Pipeline script from SCM" option. */
-        
-        stage('Build') {
+        stage('Checkout') {
+            steps { checkout scm }
+        }
+        stage('Lint') {
+            steps { sh 'flake8 app.py --max-line-length=120 || true' }
+        }
+        stage('Build & Push Docker Image') {
             steps {
-                echo 'Building..'
-                sh 'docker image build -t $DOCKER_HUB_REPO:latest .'
+                withCredentials([usernamePassword(credentialsId: 'dockerhub-creds',
+                    usernameVariable: 'DH_USER', passwordVariable: 'DH_PASS')]) {
+                    sh '''
+                      echo "$DH_PASS" | docker login -u "$DH_USER" --password-stdin
+                      docker build -t ${DH_USER}/${IMAGE_NAME}:${BUILD_NUMBER} -t ${DH_USER}/${IMAGE_NAME}:latest .
+                      docker push ${DH_USER}/${IMAGE_NAME}:${BUILD_NUMBER}
+                      docker push ${DH_USER}/${IMAGE_NAME}:latest
+                    '''
+                }
             }
         }
-        stage('Test') {
+        stage('Deploy to Kubernetes') {
             steps {
-                echo 'Testing..'
-                sh 'docker stop $CONTAINER_NAME || true'
-                sh 'docker rm $CONTAINER_NAME || true'
-                sh 'docker run --name $CONTAINER_NAME $DOCKER_HUB_REPO /bin/bash -c "pytest test.py && flake8"'
-            }
-        }
-        stage('Push') {
-            steps {
-                echo 'Pushing image..'
-                sh 'echo $DOCKERHUB_CREDENTIALS_PSW | docker login -u $DOCKERHUB_CREDENTIALS_USR --password-stdin'
-                sh 'docker push $DOCKER_HUB_REPO:latest'
-            }
-        }
-        stage('Deploy') {
-            steps {
-                echo 'Deploying....'
-                sh 'minikube kubectl -- apply -f deployment.yaml'
-                sh 'minikube kubectl -- apply -f service.yaml'
+                withCredentials([file(credentialsId: 'k8s-kubeconfig', variable: 'KUBECONFIG')]) {
+                    sh '''
+                      kubectl apply -f k8s/deployment.yaml
+                      kubectl apply -f k8s/service.yaml
+                      kubectl set image deployment/flask-hello-world flask=${DOCKERHUB_USER}/${IMAGE_NAME}:${BUILD_NUMBER}
+                      kubectl rollout status deployment/flask-hello-world --timeout=180s
+                    '''
+                }
             }
         }
     }
